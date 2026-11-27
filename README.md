@@ -1,8 +1,8 @@
-# TVOSpriteDirect Android/GameMaker bridge
+# tvo_sprite_direct Android/GameMaker bridge
 
 The Rust crate continues to export the existing C ABI for desktop tooling. On
 Android, `JNI_OnLoad` dynamically binds the native callbacks to
-`GameMakerAndroidSource/TVOSpriteDirect.java`; the bridge therefore works with
+`game_maker_android_source/TVOSpriteDirect.java`; the bridge therefore works with
 GameMaker's generated Android package name.
 
 ## Build
@@ -20,8 +20,8 @@ target/aarch64-linux-android/release/libTVOSpriteDirect.so
 ## GameMaker extension setup
 
 1. Use GameMaker's **Add Source** command to select the
-   `GameMakerAndroidSource` folder, then set the Android extension class name
-   to `TVOSpriteDirect`.
+   `game_maker_android_source` folder, then set the Android extension class name
+   to `tvo_sprite_direct`.
 2. Package `libTVOSpriteDirect.so` as
    `src/main/jniLibs/arm64-v8a/libTVOSpriteDirect.so` through the extension's
    Android `ProjectFiles` folder.
