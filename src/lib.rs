@@ -20,8 +20,8 @@ use jni::{
 };
 
 const SPECS_PATH: &str = "sprite-specs.tsv";
-const STRIP_DIR: &str = "TVODroid_Res/sprite_strips";
-const FRAME_DIR: &str = "TVODroid_Res/sprite_frames";
+const STRIP_DIR: &str = "sprite_strips";
+const FRAME_DIR: &str = "sprite_frames";
 const MAX_DIMENSION: u32 = 16384;
 const MAX_PIXELS: u64 = 16_777_216;
 const MAX_FRAME_DIMENSION: u32 = 4096;
@@ -146,6 +146,11 @@ fn load_specs() -> Vec<(i32, Spec)> {
     if lines.next().is_none() {
         return loaded;
     }
+    // Standalone packs place both media directories beside the metadata.
+    let mut media = path.parent().unwrap_or(Path::new("")).to_path_buf();
+    if !media.join(STRIP_DIR).is_dir() && !media.join(FRAME_DIR).is_dir() {
+        media.push("TVODroid_Res");
+    }
     for line in lines {
         let fields: Vec<&str> = line.split('\t').collect();
         if fields.len() < 7 {
@@ -181,10 +186,10 @@ fn load_specs() -> Vec<(i32, Spec)> {
             Ok(v) => v,
             Err(_) => continue,
         };
-        let strip_path = resource_path(STRIP_DIR).join(format!("{}.png", index));
+        let strip_path = media.join(STRIP_DIR).join(format!("{}.png", index));
         let split_frames = !is_safe_png(&strip_path, MAX_DIMENSION, MAX_PIXELS);
         if split_frames {
-            let first_frame = resource_path(FRAME_DIR)
+            let first_frame = media.join(FRAME_DIR)
                 .join(index.to_string())
                 .join("0.png");
             if !is_safe_png(&first_frame, MAX_FRAME_DIMENSION, MAX_PIXELS) {
