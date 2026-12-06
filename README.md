@@ -5,11 +5,11 @@ YES THIS IS FINAL STREAMING ASSETS SOLUTION。
 这是给 GameMaker 这坨史一样的引擎做的 Sprite 直读扩展
 
 ## Plaudite 修复补丁(UTMT/UndertaleModCli)
-`mods_patches/plaudite_patch/apply_plaudite.csx` <- 就这个文件
+`mods_patches/csx_style_patches/plaudite_patch/apply_plaudite.csx` <- 就这个文件
 
 哦对了打包剧情图片得按 `mods_patches/plaudite_patch/README.md` 把 PNG 和索引合进去
 
-PNG 就是 Plaudite 的剧情 CG 帧加那张噪声纹理页（22 张子帧 + 1 张噪声页），`android/frames.csx` 从本地资源导出
+PNG 就是 Plaudite 的剧情 CG 帧加那张噪声纹理页（22 张子帧 + 1 张噪声页），`mods_patches/csx_style_patches/plaudite_patch/android/frames.csx` 从本地资源导出
 
 索引： `tvo_locale` 里面的 catalog.sqlite，存媒体键到 PNG 的对应。（如果给Android用的话）两样最后都塞进 APK 的 `assets/tvo_locale`
 
