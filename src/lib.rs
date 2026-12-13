@@ -1,11 +1,10 @@
-// TVOSpriteDirect - Rust rewrite for Android arm64.
-// Structure and exported entry points mirror the original C# SpriteDirect exactly.
+// Shared GameMaker sprite core: Android JNI and iOS C ABI.
 
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-#[cfg(target_os = "android")]
+use std::ffi::{CStr, CString, c_char};
 use std::path::Component;
 use std::sync::{Mutex, OnceLock};
 
@@ -37,7 +36,7 @@ struct Spec {
 }
 
 static SPECS: OnceLock<Mutex<Option<Vec<(i32, Spec)>>>> = OnceLock::new();
-static RESOURCE_ROOT: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+static ROOTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 static SPRITE_ASSET_BASE: Mutex<i32> = Mutex::new(0);
 
@@ -45,76 +44,106 @@ fn specs_guard() -> &'static Mutex<Option<Vec<(i32, Spec)>>> {
     SPECS.get_or_init(|| Mutex::new(None))
 }
 
-fn resource_root_guard() -> &'static Mutex<Option<PathBuf>> {
-    RESOURCE_ROOT.get_or_init(|| Mutex::new(None))
+fn roots() -> Vec<PathBuf> {
+    ROOTS.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-fn resource_root() -> Option<PathBuf> {
-    resource_root_guard()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .clone()
+#[unsafe(no_mangle)]
+pub extern "C" fn tvo_sprite_direct_reset() {
+    *specs_guard().lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
-#[cfg(target_os = "android")]
-fn set_resource_root(root: PathBuf) {
-    let changed = {
-        let mut configured = resource_root_guard()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if configured.as_ref() == Some(&root) {
-            false
-        } else {
-            *configured = Some(root);
-            true
-        }
+fn set_roots(new: Vec<PathBuf>) {
+    let mut current = ROOTS.lock().unwrap_or_else(|e| e.into_inner());
+    if *current != new {
+        *current = new;
+        drop(current);
+        tvo_sprite_direct_reset();
+    }
+}
+
+/// # Safety
+/// Both pointers must be valid NUL-terminated UTF-8 strings during this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tvo_sprite_direct_configure(
+    documents: *const c_char,
+    bundle: *const c_char,
+) -> i32 {
+    if documents.is_null() || bundle.is_null() {
+        return 0;
+    }
+    let (Ok(doc), Ok(app)) = (
+        unsafe { CStr::from_ptr(documents) }.to_str(),
+        unsafe { CStr::from_ptr(bundle) }.to_str(),
+    ) else {
+        return 0;
     };
-
-    if changed {
-        if let Some(specs) = SPECS.get() {
-            *specs.lock().unwrap_or_else(|error| error.into_inner()) = None;
-        }
+    if !Path::new(doc).is_absolute() || !Path::new(app).is_absolute() {
+        return 0;
     }
+    set_roots(vec![doc.into(), Path::new(app).join("games"), app.into()]);
+    1
 }
 
-fn resource_path(relative_path: &str) -> PathBuf {
-    match resource_root() {
-        Some(root) => root.join(relative_path),
-        None => PathBuf::from(relative_path),
-    }
-}
-
-#[cfg(target_os = "android")]
-fn external_resource_path(relative_path: &str) -> Option<PathBuf> {
-    let relative_path = Path::new(relative_path);
-    if relative_path.is_absolute()
-        || relative_path.components().any(|component| {
-            matches!(
-                component,
-                Component::ParentDir | Component::RootDir | Component::Prefix(_)
-            )
-        })
+fn resolve(roots: &[PathBuf], name: &Path) -> Option<PathBuf> {
+    if name
+        .components()
+        .any(|p| !matches!(p, Component::Normal(_) | Component::CurDir))
     {
         return None;
     }
+    for root in roots {
+        let path = root.join(name);
+        if path.is_file() {
+            return Some(path);
+        }
+        if let Ok(tail) = name.strip_prefix("TVODroid_Res") {
+            let alt = root.join("tvodroid_res").join(tail);
+            if alt.is_file() {
+                return Some(alt);
+            }
+        }
+    }
+    None
+}
 
-    let path = resource_root()?.join(relative_path);
-    path.is_file().then_some(path)
+fn external_resource_path(relative: &str) -> Option<PathBuf> {
+    resolve(&roots(), Path::new(&relative.replace('\\', "/")))
+}
+
+/// # Safety
+/// Input must be null or a live NUL-terminated UTF-8 string. Free non-null
+/// results exactly once with tvo_sprite_direct_free_path.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tvo_sprite_direct_audio_path(name: *const c_char) -> *mut c_char {
+    if name.is_null() {
+        return std::ptr::null_mut();
+    }
+    unsafe { CStr::from_ptr(name) }
+        .to_str()
+        .ok()
+        .and_then(external_resource_path)
+        .and_then(|path| CString::new(path.to_str()?).ok())
+        .map_or(std::ptr::null_mut(), CString::into_raw)
+}
+
+/// # Safety
+/// Only pass null or an unmodified owned result from tvo_sprite_direct_audio_path.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tvo_sprite_direct_free_path(path: *mut c_char) {
+    if !path.is_null() {
+        drop(unsafe { CString::from_raw(path) });
+    }
 }
 
 fn is_safe_png(path: &Path, max_dimension: u32, max_pixels: u64) -> bool {
     let mut header = [0u8; 26];
-    let read = match fs::File::open(path) {
-        Ok(mut f) => match f.read(&mut header) {
-            Ok(n) => n,
-            Err(_) => return false,
-        },
-        Err(_) => return false,
-    };
-    if read != header.len() {
-        return false;
-    }
-    if header[0] != 0x89 || header[1] != 0x50 || header[2] != 0x4E || header[3] != 0x47 {
+    if fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut header))
+        .is_err()
+        || &header[..8] != b"\x89PNG\r\n\x1a\n"
+        || &header[12..16] != b"IHDR"
+    {
         return false;
     }
     let width = u32::from_be_bytes([header[16], header[17], header[18], header[19]]);
@@ -130,12 +159,11 @@ fn is_safe_png(path: &Path, max_dimension: u32, max_pixels: u64) -> bool {
     (width as u64) * (height as u64) <= max_pixels
 }
 
-fn load_specs() -> Vec<(i32, Spec)> {
+fn load_specs(roots: &[PathBuf]) -> Vec<(i32, Spec)> {
     let mut loaded = Vec::new();
-    let path = resource_path(SPECS_PATH);
-    if !path.exists() {
+    let Some(path) = resolve(roots, Path::new(SPECS_PATH)) else {
         return loaded;
-    }
+    };
     let text = match fs::read_to_string(&path) {
         Ok(t) => t,
         Err(_) => {
@@ -147,10 +175,13 @@ fn load_specs() -> Vec<(i32, Spec)> {
         return loaded;
     }
     // Standalone packs place both media directories beside the metadata.
-    let mut media = path.parent().unwrap_or(Path::new("")).to_path_buf();
-    if !media.join(STRIP_DIR).is_dir() && !media.join(FRAME_DIR).is_dir() {
-        media.push("TVODroid_Res");
-    }
+    let media = if roots.len() == 1
+        && (roots[0].join(STRIP_DIR).is_dir() || roots[0].join(FRAME_DIR).is_dir())
+    {
+        Path::new("")
+    } else {
+        Path::new("TVODroid_Res")
+    };
     for line in lines {
         let fields: Vec<&str> = line.split('\t').collect();
         if fields.len() < 7 {
@@ -160,7 +191,7 @@ fn load_specs() -> Vec<(i32, Spec)> {
             Ok(v) => v,
             Err(_) => continue,
         };
-        if fields[1].starts_with("_filter_") {
+        if index < 0 || fields[1].starts_with("_filter_") {
             continue;
         }
         let frames: i32 = match fields[2].trim().parse() {
@@ -182,17 +213,21 @@ fn load_specs() -> Vec<(i32, Spec)> {
             Ok(v) => v,
             Err(_) => continue,
         };
+        if !playback_speed.is_finite() {
+            continue;
+        }
         let playback_type: i32 = match fields[6].trim().parse() {
             Ok(v) => v,
             Err(_) => continue,
         };
         let strip_path = media.join(STRIP_DIR).join(format!("{}.png", index));
-        let split_frames = !is_safe_png(&strip_path, MAX_DIMENSION, MAX_PIXELS);
+        let split_frames = !resolve(roots, &strip_path)
+            .is_some_and(|p| is_safe_png(&p, MAX_DIMENSION, MAX_PIXELS));
         if split_frames {
-            let first_frame = media.join(FRAME_DIR)
-                .join(index.to_string())
-                .join("0.png");
-            if !is_safe_png(&first_frame, MAX_FRAME_DIMENSION, MAX_PIXELS) {
+            let first_frame = media.join(FRAME_DIR).join(index.to_string()).join("0.png");
+            if !resolve(roots, &first_frame)
+                .is_some_and(|p| is_safe_png(&p, MAX_FRAME_DIMENSION, MAX_PIXELS))
+            {
                 continue;
             }
         }
@@ -216,14 +251,18 @@ fn load_specs() -> Vec<(i32, Spec)> {
 fn with_specs<R>(callback: impl FnOnce(&[(i32, Spec)]) -> R) -> R {
     let mut slot = specs_guard().lock().unwrap_or_else(|e| e.into_inner());
     if slot.is_none() {
-        *slot = Some(load_specs());
+        *slot = Some(load_specs(&roots()));
     }
     callback(slot.as_deref().unwrap())
 }
 
 fn index(asset: f64) -> i32 {
     let base = *SPRITE_ASSET_BASE.lock().unwrap_or_else(|e| e.into_inner());
-    (asset.round() as i64 as i32).wrapping_sub(base)
+    let rounded = asset.round();
+    if !(i32::MIN as f64..=i32::MAX as f64).contains(&rounded) {
+        return i32::MIN;
+    }
+    (rounded as i32).checked_sub(base).unwrap_or(i32::MIN)
 }
 
 fn get_spec(asset: f64) -> Option<Spec> {
@@ -236,21 +275,21 @@ fn get_spec(asset: f64) -> Option<Spec> {
     })
 }
 
-/// [UnmanagedCallersOnly(EntryPoint = "tvo_sprite_direct_set_base", CallConvs = [CallConvCdecl])]
 #[unsafe(no_mangle)]
 pub extern "C" fn tvo_sprite_direct_set_base(sprite_zero: f64) -> f64 {
-    let base = sprite_zero.round() as i64 as i32;
-    *SPRITE_ASSET_BASE.lock().unwrap_or_else(|e| e.into_inner()) = base;
-    base as f64
+    let mut base = SPRITE_ASSET_BASE.lock().unwrap_or_else(|e| e.into_inner());
+    let rounded = sprite_zero.round();
+    if (i32::MIN as f64..=i32::MAX as f64).contains(&rounded) {
+        *base = rounded as i32;
+    }
+    *base as f64
 }
 
-/// [UnmanagedCallersOnly(EntryPoint = "tvo_sprite_direct_probe", CallConvs = [CallConvCdecl])]
 #[unsafe(no_mangle)]
 pub extern "C" fn tvo_sprite_direct_probe() -> f64 {
     with_specs(|specs| specs.len() as f64)
 }
 
-/// [UnmanagedCallersOnly(EntryPoint = "tvo_sprite_direct_valid", CallConvs = [CallConvCdecl])]
 #[unsafe(no_mangle)]
 pub extern "C" fn tvo_sprite_direct_valid(asset: f64) -> f64 {
     let idx = index(asset);
@@ -262,13 +301,11 @@ pub extern "C" fn tvo_sprite_direct_valid(asset: f64) -> f64 {
     if valid { 1.0 } else { 0.0 }
 }
 
-/// [UnmanagedCallersOnly(EntryPoint = "tvo_sprite_direct_index", CallConvs = [CallConvCdecl])]
 #[unsafe(no_mangle)]
 pub extern "C" fn tvo_sprite_direct_index(asset: f64) -> f64 {
     index(asset) as f64
 }
 
-/// [UnmanagedCallersOnly(EntryPoint = "tvo_sprite_direct_frames", CallConvs = [CallConvCdecl])]
 #[unsafe(no_mangle)]
 pub extern "C" fn tvo_sprite_direct_frames(asset: f64) -> f64 {
     match get_spec(asset) {
@@ -277,7 +314,6 @@ pub extern "C" fn tvo_sprite_direct_frames(asset: f64) -> f64 {
     }
 }
 
-/// [UnmanagedCallersOnly(EntryPoint = "tvo_sprite_direct_origin_x", CallConvs = [CallConvCdecl])]
 #[unsafe(no_mangle)]
 pub extern "C" fn tvo_sprite_direct_origin_x(asset: f64) -> f64 {
     match get_spec(asset) {
@@ -286,7 +322,6 @@ pub extern "C" fn tvo_sprite_direct_origin_x(asset: f64) -> f64 {
     }
 }
 
-/// [UnmanagedCallersOnly(EntryPoint = "tvo_sprite_direct_origin_y", CallConvs = [CallConvCdecl])]
 #[unsafe(no_mangle)]
 pub extern "C" fn tvo_sprite_direct_origin_y(asset: f64) -> f64 {
     match get_spec(asset) {
@@ -295,7 +330,6 @@ pub extern "C" fn tvo_sprite_direct_origin_y(asset: f64) -> f64 {
     }
 }
 
-/// [UnmanagedCallersOnly(EntryPoint = "tvo_sprite_direct_speed", CallConvs = [CallConvCdecl])]
 #[unsafe(no_mangle)]
 pub extern "C" fn tvo_sprite_direct_speed(asset: f64) -> f64 {
     match get_spec(asset) {
@@ -304,7 +338,6 @@ pub extern "C" fn tvo_sprite_direct_speed(asset: f64) -> f64 {
     }
 }
 
-/// [UnmanagedCallersOnly(EntryPoint = "tvo_sprite_direct_speed_type", CallConvs = [CallConvCdecl])]
 #[unsafe(no_mangle)]
 pub extern "C" fn tvo_sprite_direct_speed_type(asset: f64) -> f64 {
     match get_spec(asset) {
@@ -313,7 +346,6 @@ pub extern "C" fn tvo_sprite_direct_speed_type(asset: f64) -> f64 {
     }
 }
 
-/// [UnmanagedCallersOnly(EntryPoint = "tvo_sprite_direct_split", CallConvs = [CallConvCdecl])]
 #[unsafe(no_mangle)]
 pub extern "C" fn tvo_sprite_direct_split(asset: f64) -> f64 {
     match get_spec(asset) {
@@ -322,7 +354,6 @@ pub extern "C" fn tvo_sprite_direct_split(asset: f64) -> f64 {
     }
 }
 
-/// [UnmanagedCallersOnly(EntryPoint = "tvo_sprite_direct_count", CallConvs = [CallConvCdecl])]
 #[unsafe(no_mangle)]
 pub extern "C" fn tvo_sprite_direct_count() -> f64 {
     with_specs(|specs| specs.len() as f64)
@@ -336,7 +367,7 @@ const JNI_BRIDGE_CLASS_PROPERTY: &str = "com.tvodroid.sprite.direct.jni_class";
 
 #[cfg(target_os = "android")]
 fn ensure_android_resource_root(env: &mut JNIEnv<'_>) -> Result<(), String> {
-    if resource_root().is_some() {
+    if !roots().is_empty() {
         return Ok(());
     }
 
@@ -388,7 +419,7 @@ fn ensure_android_resource_root(env: &mut JNIEnv<'_>) -> Result<(), String> {
             return Err("External files directory path is empty".to_string());
         }
 
-        set_resource_root(PathBuf::from(path));
+        set_roots(vec![PathBuf::from(path)]);
         Ok(())
     })();
 
@@ -606,15 +637,12 @@ pub extern "system" fn JNI_OnLoad(vm: JavaVM, _reserved: *mut c_void) -> jint {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::env;
     use std::io::Write;
 
     fn write_png(path: &Path, width: u32, height: u32, bit_depth: u8, color_type: u8) {
         let mut header = [0u8; 26];
-        header[0] = 0x89;
-        header[1] = 0x50;
-        header[2] = 0x4E;
-        header[3] = 0x47;
+        header[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        header[12..16].copy_from_slice(b"IHDR");
         header[16..20].copy_from_slice(&width.to_be_bytes());
         header[20..24].copy_from_slice(&height.to_be_bytes());
         header[24] = bit_depth;
@@ -681,10 +709,7 @@ mod tests {
         )
         .unwrap();
 
-        let old_cwd = env::current_dir().unwrap();
-        env::set_current_dir(&dir).unwrap();
-        let loaded = load_specs();
-        env::set_current_dir(old_cwd).unwrap();
+        let loaded = load_specs(std::slice::from_ref(&dir));
 
         assert_eq!(loaded.len(), 3);
 
@@ -725,8 +750,7 @@ mod tests {
         )
         .unwrap();
 
-        let old_cwd = env::current_dir().unwrap();
-        env::set_current_dir(&dir).unwrap();
+        set_roots(vec![dir.clone()]);
 
         assert_eq!(tvo_sprite_direct_set_base(0.0), 0.0);
         assert_eq!(tvo_sprite_direct_probe(), 1.0);
@@ -746,7 +770,40 @@ mod tests {
         assert_eq!(tvo_sprite_direct_frames(107.0), 2.0);
         assert_eq!(tvo_sprite_direct_valid(100.0), 0.0);
 
-        env::set_current_dir(old_cwd).unwrap();
+        let docs = dir.join("Documents");
+        let app = dir.join("app");
+        fs::create_dir_all(app.join("games")).unwrap();
+        fs::create_dir_all(&docs).unwrap();
+        fs::rename(
+            dir.join("sprite-specs.tsv"),
+            app.join("games/sprite-specs.tsv"),
+        )
+        .unwrap();
+        fs::rename(dir.join("TVODroid_Res"), docs.join("tvodroid_res")).unwrap();
+        let doc = CString::new(docs.to_str().unwrap()).unwrap();
+        let bundle = CString::new(app.to_str().unwrap()).unwrap();
+        unsafe {
+            assert_eq!(
+                tvo_sprite_direct_configure(doc.as_ptr(), bundle.as_ptr()),
+                1
+            );
+            assert_eq!(tvo_sprite_direct_frames(107.0), 2.0);
+            assert!(
+                tvo_sprite_direct_audio_path(c"../app/games/sprite-specs.tsv".as_ptr()).is_null()
+            );
+            let path = tvo_sprite_direct_audio_path(c"TVODroid_Res/sprite_strips/7.png".as_ptr());
+            assert!(!path.is_null());
+            assert_eq!(
+                fs::canonicalize(CStr::from_ptr(path).to_str().unwrap()).unwrap(),
+                docs.join("tvodroid_res/sprite_strips/7.png")
+                    .canonicalize()
+                    .unwrap()
+            );
+            tvo_sprite_direct_free_path(path);
+        }
+        fs::write(docs.join("sprite-specs.tsv"), "header\n").unwrap();
+        tvo_sprite_direct_reset();
+        assert_eq!(tvo_sprite_direct_count(), 0.0);
         let _ = fs::remove_dir_all(&dir);
     }
 }
