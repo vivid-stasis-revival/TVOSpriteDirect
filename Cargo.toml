@@ -2,7 +2,7 @@
 name = "TVOSpriteDirect"
 version = "1.0.0"
 edition = "2024"
-description = "Rust rewrite of TVOSpriteDirect native plugin for VIVIDSTASIS (Android arm64)"
+description = "Rust rewrite of TVOSpriteDirect native plugin for VIVIDSTASIS (Android JNI and iOS C ABI)"
 
 [lib]
 name = "TVOSpriteDirect"
